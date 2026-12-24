@@ -44,3 +44,8 @@ Homepage = "https://github.com/AFRL-ARES"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = [
+    "default",
+    "error::DeprecationWarning:pyares_ax",
+    "error::DeprecationWarning:PyAres",
+]
