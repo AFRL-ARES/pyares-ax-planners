@@ -1,8 +1,15 @@
+"""Deprecated Bokeh live web visualizer (scheduled for removal in a future release)."""
+
+from __future__ import annotations
+
 import threading
+import warnings
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
+
 import numpy as np
 import pandas as pd
-
 from bokeh.layouts import column, row
 from bokeh.models import (
     ColumnDataSource,
@@ -18,38 +25,69 @@ from bokeh.palettes import Category10, Category20, Viridis256
 from bokeh.plotting import figure, output_file, save
 from bokeh.server.server import Server
 
+from ..math_utils import (
+    build_minimization_matrix,
+    calc_2d_pareto_indices,
+    calc_nd_pareto_indices,
+    compute_hypervolume_history,
+    normalize_parameter_value,
+)
+from ..models import ObjectiveSpec, ParameterSpec
 
-class ThreadSafeDataStore:
+BOKEH_DEPRECATION_MESSAGE = (
+    "The built-in Bokeh visualizer is deprecated and will be removed in a future release. "
+    "Please transition to the PyAres AresVisualizerService."
+)
 
-    def __init__(self):
+
+class _ThreadSafeDataStore:
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._data = {}
+        self._data: dict[str, list[Any]] = {}
 
-    def update(self, new_data):
+    def update(self, new_data: dict[str, list[Any]]) -> None:
         with self._lock:
             self._data = new_data
 
-    def get_copy(self):
+    def get_copy(self) -> dict[str, list[Any]]:
         with self._lock:
-            return dict(self._data)
+            return {k: list(v) for k, v in self._data.items()}
 
 
 class BokehIterativeVisualizer:
+    """Interactive Bokeh dashboard supporting mixed numeric, boolean, and categorical parameters."""
 
-    def __init__(self, param_cols, resp_cols, resp_opt_dict, param_bounds):
-        self.param_cols = param_cols
-        self.resp_cols = resp_cols
-        self.resp_opt_dict = resp_opt_dict
-        self.param_bounds = param_bounds
+    def __init__(
+        self,
+        param_cols: Sequence[str],
+        resp_cols: Sequence[str],
+        resp_opt_dict: dict[str, bool],
+        param_bounds: dict[str, tuple[float, float] | None] | None = None,
+        param_specs: Sequence[ParameterSpec] | None = None,
+        emit_deprecation_warning: bool = True,
+    ) -> None:
+        if emit_deprecation_warning:
+            warnings.warn(BOKEH_DEPRECATION_MESSAGE, FutureWarning, stacklevel=2)
 
-        self.store = ThreadSafeDataStore()
-        self.active_docs = set()
+        self.param_cols = list(param_cols)
+        self.resp_cols = list(resp_cols)
+        self.resp_opt_dict = dict(resp_opt_dict)
+        self.param_bounds = dict(param_bounds or {})
+        self.param_spec_map = {s.name: s for s in (param_specs or [])}
+        self._obj_specs = [
+            ObjectiveSpec(name=r, minimize=bool(self.resp_opt_dict.get(r, False)))
+            for r in self.resp_cols
+        ]
+
+        self.store = _ThreadSafeDataStore()
+        self.active_docs: set[Any] = set()
         self.active_docs_lock = threading.Lock()
 
         self.param_colors = self._get_color_map(self.param_cols)
         self.resp_colors = self._get_color_map(self.resp_cols)
 
-    def _get_color_map(self, items):
+    @staticmethod
+    def _get_color_map(items: Sequence[str]) -> dict[str, str]:
         n = len(items)
         if n <= 10:
             palette = Category10[10]
@@ -60,198 +98,88 @@ class BokehIterativeVisualizer:
             palette = [Viridis256[i * step] for i in range(n)]
         return {item: palette[i % len(palette)] for i, item in enumerate(items)}
 
-    # -------------------------------------------------------------------------
-    # Pareto Front & Hypervolume Calculation Logic
-    # -------------------------------------------------------------------------
-    def _calc_2d_pareto_data(self, data, x_resp, y_resp):
-        """Calculates 2D Pareto optimal points considering ONLY x_resp and y_resp."""
-        if not data or "iteration" not in data or len(data["iteration"]) == 0:
+    def _calc_2d_pareto_data(
+        self, data: dict[str, list[Any]], x_resp: str, y_resp: str
+    ) -> dict[str, list[Any]]:
+        if not data or not data.get("iteration"):
             return {"x": [], "y": [], "iteration": []}
-
-        x_c, y_c = f"{x_resp}_raw", f"{y_resp}_raw"
-        xs = np.array(data[x_c])
-        ys = np.array(data[y_c])
+        xs = np.array(data[f"{x_resp}_raw"], dtype=float)
+        ys = np.array(data[f"{y_resp}_raw"], dtype=float)
         iters = np.array(data["iteration"])
-
-        x_m = xs if self.resp_opt_dict.get(x_resp, True) else -xs
-        y_m = ys if self.resp_opt_dict.get(y_resp, True) else -ys
-
-        idx = []
-        for i in range(len(xs)):
-            dominated = any(
-                (x_m[j] <= x_m[i] and y_m[j] <= y_m[i])
-                and (x_m[j] < x_m[i] or y_m[j] < y_m[i])
-                for j in range(len(xs))
-                if j != i
-            )
-            if not dominated:
-                idx.append(i)
-
-        sort_idx = np.argsort(x_m[idx])
+        idx = calc_2d_pareto_indices(
+            xs,
+            ys,
+            x_minimize=self.resp_opt_dict.get(x_resp, False),
+            y_minimize=self.resp_opt_dict.get(y_resp, False),
+        )
         return {
-            "x": xs[idx][sort_idx],
-            "y": ys[idx][sort_idx],
-            "iteration": iters[idx][sort_idx],
+            "x": xs[idx].tolist(),
+            "y": ys[idx].tolist(),
+            "iteration": iters[idx].tolist(),
         }
 
-    def _calc_nd_pareto_indices(self, data):
-        """Calculates non-dominated point indices across ALL response dimensions."""
-        if not data or "iteration" not in data or len(data["iteration"]) == 0:
+    def _calc_nd_pareto_indices(self, data: dict[str, list[Any]]) -> list[int]:
+        if not data or not data.get("iteration") or not self._obj_specs:
             return []
+        n_rows = len(data["iteration"])
+        rows = [
+            {r: float(data[f"{r}_raw"][i]) for r in self.resp_cols}
+            for i in range(n_rows)
+        ]
+        m_min = build_minimization_matrix(rows, self._obj_specs, normalize=False)
+        return calc_nd_pareto_indices(m_min)
 
-        resps_matrix = []
-        for r in self.resp_cols:
-            vals = np.array(data[f"{r}_raw"])
-            is_min = self.resp_opt_dict.get(r, True)
-            resps_matrix.append(vals if is_min else -vals)
-
-        M = np.column_stack(resps_matrix)
-        n_points = len(M)
-
-        idx = []
-        for i in range(n_points):
-            dominated = any(
-                np.all(M[j] <= M[i]) and np.any(M[j] < M[i])
-                for j in range(n_points)
-                if j != i
-            )
-            if not dominated:
-                idx.append(i)
-
-        return idx
-
-    def _calc_nd_pareto_data(self, data, x_resp, y_resp):
-        """Extracts complete dataset for N-D Pareto points mapped to selected 2D projection."""
+    def _calc_nd_pareto_data(
+        self, data: dict[str, list[Any]], x_resp: str, y_resp: str
+    ) -> dict[str, list[Any]]:
         idx = self._calc_nd_pareto_indices(data)
-
-        res = {"x": [], "y": [], "iteration": []}
+        res: dict[str, list[Any]] = {"x": [], "y": [], "iteration": []}
         for p in self.param_cols:
             res[f"{p}_raw"] = []
         for r in self.resp_cols:
             res[f"{r}_raw"] = []
-
         if not idx:
             return res
 
-        res["x"] = np.array(data[f"{x_resp}_raw"])[idx]
-        res["y"] = np.array(data[f"{y_resp}_raw"])[idx]
-        res["iteration"] = np.array(data["iteration"])[idx]
-
+        res["x"] = [data[f"{x_resp}_raw"][i] for i in idx]
+        res["y"] = [data[f"{y_resp}_raw"][i] for i in idx]
+        res["iteration"] = [data["iteration"][i] for i in idx]
         for p in self.param_cols:
-            res[f"{p}_raw"] = np.array(data[f"{p}_raw"])[idx]
+            res[f"{p}_raw"] = [data[f"{p}_raw"][i] for i in idx]
         for r in self.resp_cols:
-            res[f"{r}_raw"] = np.array(data[f"{r}_raw"])[idx]
-
+            res[f"{r}_raw"] = [data[f"{r}_raw"][i] for i in idx]
         return res
 
-    def _calc_hypervolume(self, points, ref_point):
-        """Calculates exact N-dimensional hypervolume in standard minimization space."""
-        if len(points) == 0:
-            return 0.0
-
-        dim = points.shape[1]
-        if dim == 1:
-            return max(0.0, float(ref_point[0] - np.min(points[:, 0])))
-
-        if dim == 2:
-            pts = points[np.argsort(points[:, 0])]
-            hv = 0.0
-            last_y = float(ref_point[1])
-            for p in pts:
-                if p[1] < last_y:
-                    hv += (float(ref_point[0]) - p[0]) * (last_y - p[1])
-                    last_y = p[1]
-            return hv
-
-        # N-D Exact recursive dimension reduction
-        pts = points[np.argsort(points[:, 0])]
-        hv = 0.0
-        n = len(pts)
-        for i in range(n):
-            width = (
-                float(ref_point[0] - pts[i, 0])
-                if i == n - 1
-                else float(pts[i + 1, 0] - pts[i, 0])
-            )
-            if width > 0:
-                sub_pts = pts[: i + 1, 1:]
-                hv += width * self._calc_hypervolume(sub_pts, ref_point[1:])
-        return hv
-
-    def _calc_hv_data(self, data):
-        """Calculates cumulative hypervolume indicator history vs iteration."""
-        if not data or "iteration" not in data or len(data["iteration"]) == 0:
+    def _calc_hv_data(self, data: dict[str, list[Any]]) -> dict[str, list[Any]]:
+        if not data or not data.get("iteration") or not self._obj_specs:
             return {"iteration": [], "hypervolume": []}
+        n_rows = len(data["iteration"])
+        rows = [
+            {r: float(data[f"{r}_raw"][i]) for r in self.resp_cols}
+            for i in range(n_rows)
+        ]
+        hv_history = compute_hypervolume_history(rows, self._obj_specs)
+        return {"iteration": list(data["iteration"]), "hypervolume": hv_history}
 
-        iterations = data["iteration"]
-        n_samples = len(iterations)
-
-        # Normalize objectives to [0, 1] minimization space (0 = optimal, 1 = worst)
-        resps_matrix = []
-        for r in self.resp_cols:
-            vals = np.array(data[f"{r}_norm"])
-            is_min = self.resp_opt_dict.get(r, True)
-            norm_vals = vals if is_min else (1.0 - vals)
-            resps_matrix.append(norm_vals)
-
-        M = np.column_stack(resps_matrix)
-        ref_point = np.full(len(self.resp_cols), 1.1)
-
-        hv_history = []
-        for k in range(1, n_samples + 1):
-            sub_M = M[:k]
-            n_pts = len(sub_M)
-            idx = []
-            for i in range(n_pts):
-                dominated = any(
-                    np.all(sub_M[j] <= sub_M[i]) and np.any(sub_M[j] < sub_M[i])
-                    for j in range(n_pts)
-                    if j != i
-                )
-                if not dominated:
-                    idx.append(i)
-
-            pareto_pts = sub_M[idx]
-            hv_val = self._calc_hypervolume(pareto_pts, ref_point)
-            hv_history.append(hv_val)
-
-        return {"iteration": iterations, "hypervolume": hv_history}
-
-    # -------------------------------------------------------------------------
-    # Layout and Visualization Builders
-    # -------------------------------------------------------------------------
     @staticmethod
-    def style_figure(
-        fig, title_size="14pt", label_size="12pt", tick_size="10pt"
-    ):
+    def style_figure(fig: Any, title_size: str = "14pt", label_size: str = "12pt", tick_size: str = "10pt") -> None:
         fig.title.text_font_size = title_size
         fig.title.text_font_style = "bold"
-
-        for axis in [fig.xaxis, fig.yaxis]:
+        for axis in (fig.xaxis, fig.yaxis):
             axis.axis_label_text_font_size = label_size
             axis.axis_label_text_font_style = "bold"
             axis.major_label_text_font_size = tick_size
             axis.major_label_text_font_style = "normal"
 
-    def _build_ui(self, initial_data=None):
-        """Constructs an independent tree of Bokeh UI components."""
-        data = initial_data or {}
-
+    def _build_ui(self, initial_data: dict[str, list[Any]] | None = None):
+        data = initial_data or {"iteration": []}
         source = ColumnDataSource(data=data)
         x_resp = self.resp_cols[0]
-        y_resp = (
-            self.resp_cols[1]
-            if len(self.resp_cols) > 1
-            else self.resp_cols[0]
-        )
+        y_resp = self.resp_cols[1] if len(self.resp_cols) > 1 else self.resp_cols[0]
 
-        p2d_data = self._calc_2d_pareto_data(data, x_resp, y_resp)
-        pnd_data = self._calc_nd_pareto_data(data, x_resp, y_resp)
-        hv_data = self._calc_hv_data(data)
-
-        pareto_2d_source = ColumnDataSource(data=p2d_data)
-        pareto_nd_source = ColumnDataSource(data=pnd_data)
-        hv_source = ColumnDataSource(data=hv_data)
+        pareto_2d_source = ColumnDataSource(data=self._calc_2d_pareto_data(data, x_resp, y_resp))
+        pareto_nd_source = ColumnDataSource(data=self._calc_nd_pareto_data(data, x_resp, y_resp))
+        hv_source = ColumnDataSource(data=self._calc_hv_data(data))
 
         p1, p2 = self._build_ts_plots(source)
         (
@@ -262,11 +190,7 @@ class BokehIterativeVisualizer:
             pareto_hover,
             pareto_nd_scatter,
             pareto_table,
-        ) = self._build_pareto(
-            x_resp, y_resp, source, pareto_2d_source, pareto_nd_source
-        )
-
-        # Build Hypervolume progress figure with linked X-axis
+        ) = self._build_pareto(x_resp, y_resp, source, pareto_2d_source, pareto_nd_source)
         p_hv = self._build_hv_plot(hv_source, x_range=p1.x_range)
 
         ts_layout = column(p1, p2, sizing_mode="stretch_width")
@@ -284,7 +208,6 @@ class BokehIterativeVisualizer:
             ],
             sizing_mode="stretch_width",
         )
-
         return (
             layout,
             source,
@@ -299,8 +222,7 @@ class BokehIterativeVisualizer:
             pareto_nd_scatter,
         )
 
-    def _build_ts_plots(self, source):
-        """Creates the time series plot elements."""
+    def _build_ts_plots(self, source: ColumnDataSource):
         p1 = figure(
             title="Parameters vs. Iteration",
             x_axis_label="Iteration",
@@ -308,18 +230,10 @@ class BokehIterativeVisualizer:
             height=350,
             sizing_mode="stretch_width",
         )
-        self.style_figure(
-            p1, title_size="14pt", label_size="12pt", tick_size="10pt"
-        )
+        self.style_figure(p1)
         for p in self.param_cols:
             c = self.param_colors[p]
-            p1.line(
-                x="iteration",
-                y=f"{p}_norm",
-                source=source,
-                color=c,
-                line_width=2,
-            )
+            p1.line(x="iteration", y=f"{p}_norm", source=source, color=c, line_width=2)
             r = p1.scatter(
                 x="iteration",
                 y=f"{p}_norm",
@@ -350,25 +264,23 @@ class BokehIterativeVisualizer:
             height=350,
             sizing_mode="stretch_width",
         )
-        self.style_figure(
-            p2, title_size="14pt", label_size="12pt", tick_size="10pt"
-        )
-        for r in self.resp_cols:
-            c = self.resp_colors[r]
-            goal = "Min" if self.resp_opt_dict.get(r, True) else "Max"
+        self.style_figure(p2)
+        for resp in self.resp_cols:
+            c = self.resp_colors[resp]
+            goal = "Min" if self.resp_opt_dict.get(resp, False) else "Max"
             r_scat = p2.scatter(
                 x="iteration",
-                y=f"{r}_norm",
+                y=f"{resp}_norm",
                 source=source,
                 size=9,
                 fill_color=c,
                 line_color="darkgray",
                 hover_fill_color="#FF007F",
-                legend_label=f"{r} (val)",
+                legend_label=f"{resp} (val)",
             )
             p2.line(
                 x="iteration",
-                y=f"{r}_best_norm",
+                y=f"{resp}_best_norm",
                 source=source,
                 color=c,
                 line_width=2,
@@ -376,13 +288,13 @@ class BokehIterativeVisualizer:
             )
             r_best = p2.scatter(
                 x="iteration",
-                y=f"{r}_best_norm",
+                y=f"{resp}_best_norm",
                 source=source,
                 size=7,
                 fill_color="white",
                 line_color=c,
                 hover_fill_color="#FF007F",
-                legend_label=f"{r} (best {goal})",
+                legend_label=f"{resp} (best {goal})",
             )
             p2.add_tools(
                 HoverTool(
@@ -390,47 +302,43 @@ class BokehIterativeVisualizer:
                     mode="vline",
                     tooltips=[
                         ("Iteration", "@iteration"),
-                        ("Response", r),
-                        ("Actual Value", f"@{r}_raw"),
-                        ("Best So Far", f"@{r}_best_raw"),
+                        ("Response", resp),
+                        ("Actual Value", f"@{resp}_raw"),
+                        ("Best So Far", f"@{resp}_best_raw"),
                     ],
                 )
             )
 
         for p in (p1, p2):
             if p.legend:
-                legend = p.legend[0]
-                p.add_layout(legend, "right")
-                legend.click_policy = "hide"
-
-        return (p1, p2)
+                leg = p.legend[0]
+                p.add_layout(leg, "right")
+                leg.click_policy = "hide"
+        return p1, p2
 
     def _build_pareto(
-        self, x_resp, y_resp, source, pareto_2d_source, pareto_nd_source
+        self,
+        x_resp: str,
+        y_resp: str,
+        source: ColumnDataSource,
+        pareto_2d_source: ColumnDataSource,
+        pareto_nd_source: ColumnDataSource,
     ):
-        """Creates Pareto plot elements and DataTable."""
-        x_select = Select(
-            title="X-Axis Response:", value=x_resp, options=self.resp_cols
-        )
-        y_select = Select(
-            title="Y-Axis Response:", value=y_resp, options=self.resp_cols
-        )
+        x_select = Select(title="X-Axis Response:", value=x_resp, options=self.resp_cols)
+        y_select = Select(title="Y-Axis Response:", value=y_resp, options=self.resp_cols)
         if len(self.resp_cols) <= 2:
             x_select.visible = False
             y_select.visible = False
 
         p_pareto = figure(
             title="Pareto Front Analysis",
-            x_axis_label=f"{x_resp}",
-            y_axis_label=f"{y_resp}",
+            x_axis_label=x_resp,
+            y_axis_label=y_resp,
             height=400,
             sizing_mode="stretch_width",
         )
-        self.style_figure(
-            p_pareto, title_size="14pt", label_size="12pt", tick_size="10pt"
-        )
+        self.style_figure(p_pareto)
 
-        # 1. Background (All Points)
         pareto_bg = p_pareto.scatter(
             x=f"{x_resp}_raw",
             y=f"{y_resp}_raw",
@@ -440,8 +348,6 @@ class BokehIterativeVisualizer:
             hover_fill_color="#FF007F",
             legend_label="All Iterations",
         )
-
-        # 2. 2-Dimensional Pareto Front
         p_pareto.line(
             x="x",
             y="y",
@@ -460,8 +366,6 @@ class BokehIterativeVisualizer:
             line_color="blue",
             legend_label="2D Optimal",
         )
-
-        # 3. N-Dimensional Pareto Front
         pareto_nd_scatter = p_pareto.scatter(
             x="x",
             y="y",
@@ -472,7 +376,6 @@ class BokehIterativeVisualizer:
             line_color="darkorange",
             legend_label="N-D Pareto Optimal",
         )
-
         pareto_hover = HoverTool(
             renderers=[pareto_bg, pareto_nd_scatter],
             tooltips=[
@@ -482,26 +385,28 @@ class BokehIterativeVisualizer:
             ],
         )
         p_pareto.add_tools(pareto_hover)
-
         if p_pareto.legend:
             leg = p_pareto.legend[0]
             p_pareto.add_layout(leg, "right")
             leg.click_policy = "hide"
 
-        # 4. DataTable for N-D Pareto Front
-        table_columns = [
-            TableColumn(field="iteration", title="Iteration", width=60)
-        ]
+        table_columns = [TableColumn(field="iteration", title="Iteration", width=60)]
         for p in self.param_cols:
-            table_columns.append(
-                TableColumn(
-                    field=f"{p}_raw",
-                    title=f"Param: {p}",
-                    formatter=NumberFormatter(format="0.0000"),
+            spec = self.param_spec_map.get(p)
+            is_numeric = spec.is_numeric if spec is not None else (p in self.param_bounds and self.param_bounds[p] is not None)
+            if is_numeric:
+                table_columns.append(
+                    TableColumn(
+                        field=f"{p}_raw",
+                        title=f"Param: {p}",
+                        formatter=NumberFormatter(format="0.0000"),
+                    )
                 )
-            )
+            else:
+                table_columns.append(TableColumn(field=f"{p}_raw", title=f"Param: {p}"))
+
         for r in self.resp_cols:
-            goal = "Min" if self.resp_opt_dict.get(r, True) else "Max"
+            goal = "Min" if self.resp_opt_dict.get(r, False) else "Max"
             table_columns.append(
                 TableColumn(
                     field=f"{r}_raw",
@@ -517,7 +422,6 @@ class BokehIterativeVisualizer:
             sizing_mode="stretch_width",
             index_position=None,
         )
-
         return (
             x_select,
             y_select,
@@ -528,28 +432,17 @@ class BokehIterativeVisualizer:
             pareto_table,
         )
 
-    def _build_hv_plot(self, hv_source, x_range=None):
-        """Creates the Hypervolume vs Iteration progress figure."""
+    def _build_hv_plot(self, hv_source: ColumnDataSource, x_range=None):
         p_hv = figure(
             title="Hypervolume Indicator Progress",
             x_axis_label="Iteration",
             y_axis_label="Hypervolume Indicator",
-            x_range=x_range,  # LINKED X-AXIS with Time Series plots
+            x_range=x_range,
             height=300,
             sizing_mode="stretch_width",
         )
-        self.style_figure(
-            p_hv, title_size="14pt", label_size="12pt", tick_size="10pt"
-        )
-
-        p_hv.line(
-            x="iteration",
-            y="hypervolume",
-            source=hv_source,
-            color="purple",
-            line_width=2,
-            legend_label="Hypervolume",
-        )
+        self.style_figure(p_hv)
+        p_hv.line(x="iteration", y="hypervolume", source=hv_source, color="purple", line_width=2, legend_label="Hypervolume")
         r_scat = p_hv.scatter(
             x="iteration",
             y="hypervolume",
@@ -560,37 +453,24 @@ class BokehIterativeVisualizer:
             hover_fill_color="#FF007F",
             legend_label="Hypervolume",
         )
-
-        hover_hv = HoverTool(
-            renderers=[r_scat],
-            mode="vline",
-            tooltips=[
-                ("Iteration", "@iteration"),
-                ("Hypervolume", "@hypervolume{0.0000}"),
-            ],
+        p_hv.add_tools(
+            HoverTool(
+                renderers=[r_scat],
+                mode="vline",
+                tooltips=[("Iteration", "@iteration"), ("Hypervolume", "@hypervolume{0.0000}")],
+            )
         )
-        p_hv.add_tools(hover_hv)
-
         if p_hv.legend:
             leg = p_hv.legend[0]
             p_hv.add_layout(leg, "right")
             leg.click_policy = "hide"
-
         return p_hv
 
-    # -------------------------------------------------------------------------
-    # Server Lifecycle & Event Dispatch
-    # -------------------------------------------------------------------------
-    def bkapp(self, doc):
-        """Bokeh server document binding per client."""
+    def bkapp(self, doc: Any) -> None:
         with self.active_docs_lock:
             self.active_docs.add(doc)
+        doc.on_session_destroyed(lambda _ctx: self.active_docs.discard(doc))
 
-        doc.on_session_destroyed(
-            lambda session_context: self.active_docs.discard(doc)
-        )
-
-        initial_data = self.store.get_copy()
         (
             layout,
             source,
@@ -602,26 +482,20 @@ class BokehIterativeVisualizer:
             p_pareto,
             pareto_bg,
             pareto_hover,
-            pareto_nd_scatter,
-        ) = self._build_ui(initial_data)
+            _pareto_nd_scatter,
+        ) = self._build_ui(self.store.get_copy())
 
-        def update_pareto():
+        def update_pareto() -> None:
             data = self.store.get_copy()
-            pareto_2d_source.data = self._calc_2d_pareto_data(
-                data, x_select.value, y_select.value
-            )
-            pareto_nd_source.data = self._calc_nd_pareto_data(
-                data, x_select.value, y_select.value
-            )
+            pareto_2d_source.data = self._calc_2d_pareto_data(data, x_select.value, y_select.value)
+            pareto_nd_source.data = self._calc_nd_pareto_data(data, x_select.value, y_select.value)
             hv_source.data = self._calc_hv_data(data)
 
-        def on_dropdown_change(attr, old, new):
+        def on_dropdown_change(_attr, _old, _new) -> None:
             pareto_bg.glyph.x = f"{x_select.value}_raw"
             pareto_bg.glyph.y = f"{y_select.value}_raw"
-
-            p_pareto.xaxis.axis_label = f"{x_select.value}"
-            p_pareto.yaxis.axis_label = f"{y_select.value}"
-
+            p_pareto.xaxis.axis_label = x_select.value
+            p_pareto.yaxis.axis_label = y_select.value
             pareto_hover.tooltips = [
                 ("Iteration", "@iteration"),
                 (x_select.value, f"@{x_select.value}_raw"),
@@ -632,7 +506,7 @@ class BokehIterativeVisualizer:
         x_select.on_change("value", on_dropdown_change)
         y_select.on_change("value", on_dropdown_change)
 
-        def refresh_session_data():
+        def refresh_session_data() -> None:
             latest = self.store.get_copy()
             if latest:
                 source.data = latest
@@ -641,47 +515,70 @@ class BokehIterativeVisualizer:
         doc.user_refresh = refresh_session_data
         doc.add_root(layout)
 
-    def save_snapshot(self, filepath: str):
-        """Generates an HTML visualization archive alongside full and N-D Pareto CSV exports."""
-        current_data = self.store.get_copy()
-        snapshot_layout, *_ = self._build_ui(current_data)
-
-        # Save HTML interface
-        output_file(
-            str(Path(filepath) / "visualizer.html"),
-            mode="inline",
-            title="Iteration Archive",
-        )
-        save(snapshot_layout)
-
-        # Export raw CSV files if data is available
-        if (
-            current_data
-            and "iteration" in current_data
-            and len(current_data["iteration"]) > 0
-        ):
-            full_df = pd.DataFrame(current_data)
-            full_df.to_csv(
-                str(Path(filepath) / "visualizer_full_data.csv"), index=False
+    def _transform_dataframe(self, df: pd.DataFrame) -> dict[str, list[Any]]:
+        """Convert dataframe into Bokeh plot columns with mixed-type parameter support."""
+        if len(df) == 0:
+            return {"iteration": []}
+        data: dict[str, list[Any]] = {
+            "iteration": (
+                df["iteration"].tolist()
+                if "iteration" in df.columns
+                else list(range(1, len(df) + 1))
             )
+        }
+        for p in self.param_cols:
+            raw_vals = df[p].tolist() if p in df.columns else [None] * len(df)
+            data[f"{p}_raw"] = raw_vals
+            spec = self.param_spec_map.get(p)
+            if spec is not None:
+                data[f"{p}_norm"] = [normalize_parameter_value(spec, v) for v in raw_vals]
+            else:
+                bounds = self.param_bounds.get(p)
+                if bounds is not None and bounds[1] != bounds[0]:
+                    lo, hi = float(bounds[0]), float(bounds[1])
+                    data[f"{p}_norm"] = [
+                        float((float(v) - lo) / (hi - lo)) if pd.notna(v) else 0.5
+                        for v in raw_vals
+                    ]
+                else:
+                    # Fallback for un-typed boolean or string parameters
+                    unique_vals = list(dict.fromkeys(str(v) for v in raw_vals))
+                    if len(unique_vals) <= 1:
+                        data[f"{p}_norm"] = [0.5] * len(raw_vals)
+                    else:
+                        idx_map = {k: i / (len(unique_vals) - 1) for i, k in enumerate(unique_vals)}
+                        data[f"{p}_norm"] = [idx_map[str(v)] for v in raw_vals]
 
-            nd_indices = self._calc_nd_pareto_indices(current_data)
-            pareto_df = full_df.iloc[nd_indices].copy()
-            pareto_df.to_csv(
-                str(Path(filepath) / "visualizer_nd_pareto.csv"), index=False
-            )
+        for r in self.resp_cols:
+            r_raw = pd.to_numeric(df[r], errors="coerce") if r in df.columns else pd.Series([np.nan] * len(df))
+            data[f"{r}_raw"] = r_raw.tolist()
+            finite = r_raw.dropna()
+            if len(finite) == 0:
+                data[f"{r}_norm"] = [np.nan] * len(r_raw)
+                data[f"{r}_best_raw"] = [np.nan] * len(r_raw)
+                data[f"{r}_best_norm"] = [np.nan] * len(r_raw)
+                continue
+            r_min, r_max = float(finite.min()), float(finite.max())
+            denom = r_max - r_min
+            is_min = self.resp_opt_dict.get(r, False)
+            best_raw = r_raw.cummin() if is_min else r_raw.cummax()
+            data[f"{r}_best_raw"] = best_raw.tolist()
+            if denom != 0.0:
+                data[f"{r}_norm"] = ((r_raw - r_min) / denom).tolist()
+                data[f"{r}_best_norm"] = ((best_raw - r_min) / denom).tolist()
+            else:
+                data[f"{r}_norm"] = [0.5] * len(r_raw)
+                data[f"{r}_best_norm"] = [0.5] * len(r_raw)
+        return data
 
-    def push_update(self, df: pd.DataFrame):
-        """Thread-safe update broadcasted across all active documents."""
+    def push_update(self, df: pd.DataFrame) -> None:
         data = self._transform_dataframe(df)
         self.store.update(data)
 
         with self.active_docs_lock:
             docs = list(self.active_docs)
-
         for d in docs:
-
-            def cb(doc_ref=d):
+            def cb(doc_ref=d) -> None:
                 try:
                     if hasattr(doc_ref, "user_refresh"):
                         doc_ref.user_refresh()
@@ -690,110 +587,90 @@ class BokehIterativeVisualizer:
 
             d.add_next_tick_callback(cb)
 
-    def _transform_dataframe(self, df: pd.DataFrame) -> dict:
-        """Process incoming dataframe into dictionary needed for plots."""
-        data = {
-            "iteration": (
-                df["iteration"].tolist()
-                if "iteration" in df.columns
-                else list(range(1, len(df) + 1))
-            )
-        }
-        for p in self.param_cols:
-            p_min, p_max = self.param_bounds[p]
-            data[f"{p}_raw"] = df[p].tolist()
-            denom = p_max - p_min
-            data[f"{p}_norm"] = (
-                ((df[p] - p_min) / denom).tolist()
-                if denom != 0
-                else [0.5] * len(df)
-            )
+    def save_snapshot(self, filepath: str) -> None:
+        current_data = self.store.get_copy()
+        snapshot_layout, *_ = self._build_ui(current_data)
+        out_dir = Path(filepath)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        output_file(
+            str(out_dir / "visualizer.html"),
+            mode="inline",
+            title="Iteration Archive (Deprecated Bokeh Visualizer)",
+        )
+        save(snapshot_layout)
 
-        for r in self.resp_cols:
-            r_raw = df[r]
-            data[f"{r}_raw"] = r_raw.tolist()
-            r_min, r_max = r_raw.min(), r_raw.max()
-            denom = r_max - r_min
-            data[f"{r}_norm"] = (
-                ((r_raw - r_min) / denom).tolist()
-                if denom != 0
-                else [0.5] * len(df)
-            )
-            is_min = self.resp_opt_dict.get(r, True)
-            best_raw = r_raw.cummin() if is_min else r_raw.cummax()
-            data[f"{r}_best_raw"] = best_raw.tolist()
-            data[f"{r}_best_norm"] = (
-                ((best_raw - r_min) / denom).tolist()
-                if denom != 0
-                else [0.5] * len(df)
-            )
-        return data
+        if current_data and current_data.get("iteration"):
+            full_df = pd.DataFrame(current_data)
+            full_df.to_csv(out_dir / "visualizer_full_data.csv", index=False)
+            nd_indices = self._calc_nd_pareto_indices(current_data)
+            full_df.iloc[nd_indices].copy().to_csv(out_dir / "visualizer_nd_pareto.csv", index=False)
 
 
 class VisualizerServerManager:
+    """Manages lifecycle of the deprecated Bokeh web dashboard server."""
 
-    def __init__(self, port=5006):
+    def __init__(self, port: int = 5006, warn_on_start: bool = True) -> None:
         self.port = port
-        self.current_instance_id = None
-        self.server = None
-        self.io_thread = None
-        self.visualizer = None
+        self.warn_on_start = warn_on_start
+        self.current_instance_id: str | None = None
+        self.server: Server | None = None
+        self.io_thread: threading.Thread | None = None
+        self.visualizer: BokehIterativeVisualizer | None = None
         self._lock = threading.Lock()
+        self._warned = False
 
-    def sync_instance(self, instance_id, visualizer_cls, **visualizer_kwargs):
-        """Checks if instance_id has changed.
+    def _emit_deprecation_notice(self) -> None:
+        if self.warn_on_start and not self._warned:
+            self._warned = True
+            print(f"[DEPRECATION NOTICE] {BOKEH_DEPRECATION_MESSAGE}")
+            warnings.warn(BOKEH_DEPRECATION_MESSAGE, FutureWarning, stacklevel=3)
 
-        If changed, cleanly tears down the running server and starts a new
-        instance with updated parameter schemas.
-        """
+    def sync_instance(self, instance_id: str, visualizer_cls=BokehIterativeVisualizer, **visualizer_kwargs):
         with self._lock:
-            if self.current_instance_id == instance_id and self.server:
+            if self.current_instance_id == instance_id and self.server is not None:
                 return self.visualizer
 
-            if self.server:
+            self._emit_deprecation_notice()
+            if self.server is not None:
                 self._stop_server_unlocked()
 
+            visualizer_kwargs.setdefault("emit_deprecation_warning", False)
             self.visualizer = visualizer_cls(**visualizer_kwargs)
-
             self.server = Server(
                 {"/": self.visualizer.bkapp},
                 port=self.port,
                 allow_websocket_origin=["*"],
             )
             self.server.start()
-
-            self.io_thread = threading.Thread(
-                target=self.server.io_loop.start
-            )
-            self.io_thread.daemon = True
+            self.io_thread = threading.Thread(target=self.server.io_loop.start, daemon=True)
             self.io_thread.start()
-
             self.current_instance_id = instance_id
             return self.visualizer
 
-    def _stop_server_unlocked(self):
-        """Tears down Tornado I/O loop and unbinds port socket."""
-        if self.server:
-            self.server.stop()
+    def _stop_server_unlocked(self) -> None:
+        if self.server is not None:
+            try:
+                self.server.stop()
+                if self.server.io_loop is not None:
+                    self.server.io_loop.add_callback(self.server.io_loop.stop)
+                if self.io_thread is not None and self.io_thread.is_alive():
+                    self.io_thread.join(timeout=3.0)
+            finally:
+                self.server = None
+                self.io_thread = None
+                self.visualizer = None
+                self.current_instance_id = None
 
-            if self.server.io_loop:
-                self.server.io_loop.add_callback(self.server.io_loop.stop)
-
-            if self.io_thread and self.io_thread.is_alive():
-                self.io_thread.join(timeout=3.0)
-
-            self.server = None
-            self.io_thread = None
-            self.visualizer = None
-
-    def push_update(self, df):
-        """Pushes data update to active visualizer."""
+    def stop(self) -> None:
         with self._lock:
-            if self.visualizer:
+            self._stop_server_unlocked()
+
+    def push_update(self, df: pd.DataFrame) -> None:
+        with self._lock:
+            if self.visualizer is not None:
                 self.visualizer.push_update(df)
 
-    def save_snapshot(self, filepath):
-        """Saves offline snapshot using active visualizer."""
+    def save_snapshot(self, filepath: str) -> None:
         with self._lock:
-            if self.visualizer:
+            if self.visualizer is not None:
                 self.visualizer.save_snapshot(filepath)
