@@ -259,10 +259,14 @@ class AxBOPlanner(AxPlannerBase):
         init_seed = int(raw_seed) if raw_seed not in (None, "") else None
         use_existing = bool(ctx.settings.get("Count Seed Data Toward Initialization", True))
 
+        # Disable CenterGenerationNode when historical trials are already attached:
+        # in Ax 1.4 stateless reconstruction, Center->Sobol does not re-evaluate
+        # Sobol's MinTrials transition in the same get_next_trials() call.
         client.configure_generation_strategy(
             method=method,  # type: ignore[arg-type]
             initialization_budget=init_budget,
             initialization_random_seed=init_seed,
+            initialize_with_center=(len(ctx.trials) == 0),
             use_existing_trials_for_initialization=use_existing,
             fit_tracking_metrics=False,
         )

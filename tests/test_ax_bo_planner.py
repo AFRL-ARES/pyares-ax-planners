@@ -276,3 +276,43 @@ def test_quality_method_fails_cleanly_without_optional_deps(monkeypatch):
     assert len(plans) == 1
     assert plans[0].outcome == Outcome.FAILURE
     assert "fully_bayesian" in plans[0].error_string
+
+
+def test_stateless_planner_transitions_to_botorch_mbm():
+    """Regression test: stateless reconstruction must transition Sobol -> MBM after init budget."""
+    observed_nodes: list[str] = []
+
+    class _InspectingPlanner(AxBOPlanner):
+        def generate_trials(self, client, ctx):
+            arms = super().generate_trials(client, ctx)
+            observed_nodes.append(client._generation_strategy.current_node_name)
+            return arms
+
+    planner = _InspectingPlanner()
+    req = _build_numeric_request(
+        [("x1", 0.0, 10.0, None), ("x2", 0.0, 10.0, None)],
+        history_rows=[
+            {"x1": 1.0, "x2": 2.0},
+            {"x1": 4.0, "x2": 5.0},
+            {"x1": 7.0, "x2": 8.0},
+            {"x1": 2.0, "x2": 9.0},
+            {"x1": 8.0, "x2": 1.0},
+        ],
+        outcomes_rows=[
+            {"err": 20.0},
+            {"err": 5.0},
+            {"err": 15.0},
+            {"err": 12.0},
+            {"err": 30.0},
+        ],
+        settings={
+            "Minimize": [{"objective_name": "err", "minimize": True}],
+            "Initialization Budget": 4,
+            "RNG Seed": 42,
+            "Verbose Output": False,
+        },
+        batch_size=1,
+    )
+    plans = planner.call_planner(req)
+    assert len(plans) == 1 and plans[0].outcome == Outcome.SUCCESS
+    assert observed_nodes == ["MBM"]
