@@ -1,177 +1,163 @@
-# PyAres Ax Planners
+# PyAres Ax Planners (`v1.0.0`)
 
-This repository contains methods and examples for using Bayesian optimization planners based on Meta's Ax API with ARES OS using PyAres. It provides a compatibility layer to translate ARES OS planning requests into a format compatible with the Ax platform.
+`pyares-ax` wraps Meta's Adaptive Experimentation (**Ax**, `ax-platform >= 1.4.0`, `ax.api.Client`) framework as **PyAres** (`>= 1.4.0b3`) gRPC planning and visualization services for **ARES OS** (`v2.8.0-beta.3+`, `ares-datamodel >= 0.43.0`).
+
+> **Note (`v1.0.0` Breaking Modernization)**
+> `v1.0.0` replaces the deprecated `AxClient` service API, the legacy `pyares_Ax` package name, and the split `start_pyares_sobo_planner.py` / `start_pyares_mobo_planner.py` launchers with the PEP 8 `pyares_ax` package (`AxPlannerBase`, `AxBOPlanner`) and unified `start_pyares_ax_planner.py` / `pyares-ax-planner` CLI.
 
 ## Features
-* **Custom Constraints**: Supports the use of implicit values within constraints and evaluates constraint strings via SymPy prior to planning.
-* **Implicit Values & Parameters**: Supports planning with implicit variables in cases where constraints mandate that some pramters coming from ARES OS are dependent on other paramters. You can define implicit values using SymPy-compatible string expressions (e.g., `"flow_4 = total_flow - (flow_1 + flow_2 + flow_3)"`). 
-* **Interactive Web Visualizer**: Hosts a local web-based visualizer powered by [Bokeh](https://bokeh.org/) allowing you to visuzlize conditions, results, and pareto fronts in real time.
 
-## Currently Implemented Planners
-* **Bayesian Optimization (BO) for continuous variables**:`Continuous_BO_Ax_Planner` provides single or multi-objective optimization for continuous variables.
+- **Unified SOBO & MOBO Optimization**: Single `AxBOPlanner` built on `ax.api.Client` supporting single-objective, scalarized, and multi-objective campaigns with batch planning (`batch_size >= 1`).
+- **Mixed Search Spaces**: Supports `NUMBER`, `FLOAT`, `INT`, `BOOLEAN`, and `STRING` (with explicit choices via `Parameter Overrides`), plus per-parameter `linear`/`log` scaling and exact decimal `step_size`.
+- **Safe SymPy Implicit Parameters & Linear Bound Propagation**: Supports `"<name> = <expr>"` constants, derived values, and dependent ARES parameters using a restricted SymPy parser. For linear implicit parameters (e.g., `flow_4 = total_flow - (flow_1 + flow_2 + flow_3)`), finite ARES `[min, max]` bounds are automatically propagated into Ax linear parameter constraints.
+- **Outcome Constraints & Failed Trial Resilience**: Supports Ax 1.4 outcome constraints (including constraints on objective metrics in MOBO) and maps `PLAN_FAILED`, `PLAN_UNACHIEVABLE`, and non-finite analyzer outputs cleanly to `mark_trial_failed` / `mark_trial_abandoned`.
+- **Planner-Led Stopping Criteria**: Optional `Target Thresholds` and `Stagnation Window` / `Stagnation Tolerance` settings emit `ObjectiveStatus.OBJECTIVE_ACHIEVED`.
+- **Dual Visualization**:
+  - **Primary (Recommended)**: `AxPlotlyVisualizerService` (`PyAres.Visualizers.AresVisualizerService`, default port `7084`) serving interactive Plotly charts directly to **ARES OS v2.8+** (`PlotlyViewer.razor`).
+  - **Deprecated**: Built-in Bokeh web dashboard (default port `5006`) — emits a deprecation notice on startup and **will be removed in a future release**.
+- **Stateless Per-Request Design**: Reconstructs an isolated `ax.api.Client` on every request (safe for interleaved multi-campaign requests) and optionally writes `ax_client_snapshot.json`, `trials_summary.csv`/`.xlsx`, and Ax Plotly diagnostic HTML reports to `Output Folder`.
 
-* More to come!
+## Installation (Python >= 3.11)
 
-## Installation & Environment Setup
+A dedicated Python 3.11+ environment is recommended.
 
-This project requires **Python >=3.11**. A dedicated environment is highly recommended to keep module dependences for differnt PyAres services from causing issues.
+### Option A: `uv` (Recommended)
 
-### Option A: Using Anaconda / Miniconda / Miniforge (Recommended)
+```bash
+uv venv --python 3.12 .venv
+source .venv/bin/activate
+uv pip install -e ".[dev]"
+```
 
-1.  **Create the environment:**
-    ```bash
-    conda create -n pyares_ax python=3.11 pip setuptools
-    ```
-2.  **Activate the environment:**
-    ```bash
-    conda activate pyares_ax
-    ```
-3.  **Install the package:**
-    Navigate to the project root directory and run:
-    ```bash
-    pip install .
-    ```
-    *Note: This will automatically install dependencies listed in `pyproject.toml`.*
+### Option B: `conda` / `mamba`
 
-### Option B: Using Python venv
+```bash
+conda create -n pyares_ax python=3.12 pip
+conda activate pyares_ax
+pip install .
+```
 
-1.  **Ensure you have Python >=3.10 installed:**
-    Check your version:
-    ```bash
-    python3 --version
-    ```
-2.  **Create the virtual environment:**
-    ```bash
-    python3 -m venv pyares_ax_venv
-    ```
-3.  **Activate the environment:**
-    * **Windows:**
-        ```powershell
-        .\pyares_ax_venv\Scripts\activate
-        ```
-    * **Linux/macOS:**
-        ```bash
-        source pyares_ax_venv/bin/activate
-        ```
-4.  **Install the package:**
-    ```bash
-    pip install .
-    ```
+### Optional Fully-Bayesian (SAASBO) Support
+
+To use `Generation Method = "quality"` (fully Bayesian NUTS via JAX/NumPyro), install the optional extra:
+
+```bash
+pip install ".[fully_bayesian]"
+```
 
 ## Quick Start
 
-To launch the planner service, run the provided startup scripts:
+Launch the unified planner and visualizer services:
+
 ```bash
-python start_pyares_mobo_planner.py
-```
-or 
-```bash
-python start_pyares_sobo_planner.py
+python start_pyares_ax_planner.py
+# or via the installed console script:
+pyares-ax-planner
 ```
 
-Which initializes the `Continuous_BO_Ax_Planner` configured for single or multi-objective optimizatio and starts the `AresPlannerService`.
-Both scripts support the following options for easy configuration at lauch time:
-* `-p`: The network port to host the planner service on. (Default: 1337 (SOBO) 1336 (MOBO))
-* `-l`: Whether to host the service only on localhost. (Default: True) 
-* `-bp`: the network port for the built in Bokeh-based visualizer for tracking experiment progress. (Default: 2337 (SOBO) 2336 (MOBO))
+### CLI Options & Default Ports
 
+Ports align with standard PyAres conventions:
 
-## Planner Settings
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-p`, `--port` | `7082` | gRPC port for `AresPlannerService` |
+| `-vp`, `--visualizer-port` | `7084` | gRPC port for `AresVisualizerService` (Plotly) |
+| `-bp`, `--bokeh-port` | `5006` | HTTP port for deprecated Bokeh dashboard |
+| `--local` / `--no-local` | `--local` | Bind to localhost only or expose on LAN |
+| `--multi-objective` / `--no-multi-objective` | `--multi-objective` | Advertise `multi_objective_capable` to ARES OS |
+| `--visualizer-service` / `--no-visualizer-service` | `--visualizer-service` | Enable/disable `AxPlotlyVisualizerService` |
+| `--bokeh` / `--no-bokeh` | `--bokeh` | Enable/disable deprecated Bokeh dashboard |
+| `--timeout` | `120` | RPC timeout advertised to ARES OS (seconds) |
 
-The `PyAres_Ax_Planner` exposes several settings by defualt that can be configured directly from ARES OS:
+> **Bokeh Deprecation Notice**
+> When `--bokeh` is enabled, startup prints a `[DEPRECATION NOTICE]` and emits a `FutureWarning`. Pass `--no-bokeh` to disable it and connect ARES OS to the `AresVisualizerService` endpoint on port `7084` instead.
 
-* **Constraints**: An array of string constraints evaluated by SymPy.
-* **Implicit Values**: An array of string definitions for calculating implicit factors and parameters.
-* **Parameter Value Type**: A string restricted to either `'Planned'` or `'Acheived'` (Default: `'Planned'`).
-* **Verbose Output**: A boolean to toggle detailed logging in the console (Default: `True`).
+### Connecting in ARES OS (`v2.8.0-beta.3+`)
 
-Specific planner instances can implement additonal settings.
+1. **Planner**: Add a remote planner pointing to `http://localhost:7082` (`Ax BO Planner`, `multi_objective_capable = True`).
+2. **Visualizer (Recommended)**: Add a remote visualizer pointing to `http://localhost:7084` (`Ax Plotly Visualizer`). Planner-coupled charts (`Parameter & Objective History`, `Pareto Front`, `Hypervolume Progress`, `Ax Surrogate Diagnostics`) mark all input schema fields as optional so they can be added without echoing planned parameters back from devices. `Mapped 2D Scatter` requires `x` and `y` numeric bindings from any device output or analyzer objective.
 
-***
+## ARES OS Planner Settings Reference
+
+| Setting | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `Seed Data` | `STRING` | `""` | Path to a `.csv`, `.xlsx`, or `.xls` seed dataset |
+| `Constraints` | `STRING_ARRAY` | `[]` | Linear parameter constraints (supports `{constant}` placeholders) |
+| `Implicit Values` | `STRING_ARRAY` | `[]` | SymPy rules `"<name> = <expr>"` for constants and implicit ARES parameters |
+| `Parameter Value Type` | `STRING` | `"Planned"` | `"Planned"` or `"Achieved"` (fixed from legacy `"Acheived"` typo) |
+| `Parameter Overrides` | `LIST<STRUCT>` | `[]` | `{parameter_name, scaling, step_size, choices_csv, is_ordered}` |
+| `Minimize` | `LIST<STRUCT>` | `[]` | `{objective_name, minimize}` (objectives default to maximize) |
+| `Objective Expression` | `STRING` | `""` | Optional Ax expression override (e.g., `"-cost, score"` or `"2*score - cost"`) |
+| `Outcome Constraints` | `STRING_ARRAY` | `[]` | Ax outcome constraints (e.g., `["pressure <= 50.0"]`) |
+| `Generation Method` | `STRING` | `"fast"` | `"fast"` (default BoTorch GP), `"quality"` (SAASBO), or `"random_search"` |
+| `Initialization Budget` | `INT` | `0` | Sobol trials before BO starts (`0` = Ax automatic budget) |
+| `Count Seed Data Toward Initialization` | `BOOLEAN` | `True` | Maps to `use_existing_trials_for_initialization` |
+| `RNG Seed` | `INT` | `None` | Optional seed for reproducible Sobol initialization |
+| `Target Thresholds` | `LIST<STRUCT>` | `[]` | `{objective_name, target_value}` to report `OBJECTIVE_ACHIEVED` |
+| `Stagnation Window` | `INT` | `0` | Consecutive feasible trials without improvement before stopping (`0` = off) |
+| `Stagnation Tolerance` | `NUMBER` | `1e-4` | Minimum relative improvement inside `Stagnation Window` |
+| `Output Folder` | `STRING` | `""` | Optional directory for JSON snapshots, CSV/XLSX tables, and HTML reports |
+| `Save Ax Diagnostics` | `BOOLEAN` | `False` | Export Ax `compute_analyses()` Plotly HTML cards into `Output Folder` |
+| `Verbose Output` | `BOOLEAN` | `True` | Log captured Ax messages and proposed arms to stdout |
+
+*Metric names that are Python keywords (such as `yield`) or contain spaces/symbols are automatically sanitized internally for Ax's expression parser.*
 
 ## Implementing a Custom Planner
 
-You can easily create your own Ax-based planner for ARES OS by subclassing the `PyAres_Ax_Planner` base class. This base class handles all the heavy lifting of translating PyAres requests, processing historical/seed data into pandas DataFrames, and managing implicit constraints. 
-
-To implement a custom planner, you need to follow these steps:
-
-### 1. Subclass `PyAres_Ax_Planner` and Override Initialization Attributes
-In your subclass's `__init__` method, call `super().__init__()` and then override the placeholder attributes with your planner's specific information.
+Subclass `AxPlannerBase` and override the typed `ax.api.Client` hooks instead of implementing a raw-dict callback:
 
 ```python
-from pyares_Ax.ax import PyAres_Ax_Planner
+from ax.api.client import Client
 from PyAres import AresDataType
 
-class MyCustom_Ax_Planner(PyAres_Ax_Planner):
-    def __init__(self):
+from pyares_ax import AxPlannerBase, ObjectiveSpec, PlanningContext
+
+
+class MyCustomAxPlanner(AxPlannerBase):
+    def __init__(self) -> None:
         super().__init__()
-        # Override generic planner info
         self.name = "My Custom Ax Planner"
-        self.description = "A tailored Ax Bayesian Optimization planner."
         self.version_number = "1.0.0"
-        
-        # Link to your custom planning function
-        self.plan_function = my_custom_planner_logic 
-        
-        # Add any planner-specific settings exposed to ARES OS
-        self.add_setting('Minimize', AresDataType.BOOLEAN, False)
-        self.add_setting('Custom Iterations', AresDataType.NUMBER, default_value=10)
+        self.description = "Custom Ax 1.4 Client-based ARES planner."
+        self.add_setting("Initialization Budget", AresDataType.INT, default_value=5)
+
+    def build_objectives(self, request, settings, seed_objective_names):
+        return [ObjectiveSpec(name="score", minimize=False)], "score", []
+
+    def configure_generation_strategy(self, client: Client, ctx: PlanningContext) -> None:
+        client.configure_generation_strategy(
+            method="fast",
+            initialization_budget=ctx.settings.get("Initialization Budget") or None,
+        )
+
+
+if __name__ == "__main__":
+    service = MyCustomAxPlanner().create_planner_service(port=7082)
+    service.start()
 ```
 
-### 2. Override `_configure_objectives()`
-The base class contains a `_configure_objectives` method that acts as a placeholder. You are expected to override this method in your child class to properly configure the Ax `ObjectiveProperties` based on the settings provided by ARES OS.
+`AxPlannerBase` automatically handles parameter schema translation, SymPy implicit rules and linear bound propagation, seed/trial ingestion, metric name sanitization, failed/abandoned trial attachment, stopping evaluation, and snapshot export.
 
-```python
-    def _configure_objectives(self):
-        # Example: Setting objective direction based on a user setting
-        minimize_flag = self.settings.get('Minimize', False)
-        self.objectives = {'objective': ObjectiveProperties(minimize=minimize_flag)}
+## Testing & Benchmarks
+
+Run the automated test suite:
+
+```bash
+pytest -v tests/
 ```
 
-### 3. Define Your `plan_function`
-The `plan_function` is the core routine of your planner. It is called by the compatibility layer and is provided with fully parsed and formatted Ax API inputs. It must accept specific arguments and return a dictionary containing the proposed next test condition.
+Run the pure-NumPy synthetic SOBO or MOBO benchmark (no C `noise` extension required):
 
-```python
-from ax.service.ax_client import AxClient
-
-def my_custom_planner_logic(parameters: list[dict], 
-                            objective: dict, 
-                            constraints: list[str], 
-                            data: list[dict],
-                            settings: dict,
-                            batch_size:int=1) -> dict:
-    """
-    Args:
-        parameters: List of Ax formatted parameters
-        objective: Dict containing the ObjectiveProperties object
-        constraints: List of string constraints (evaluated by SymPy)
-        data: List of dicts representing historical trials ('parameters' and 'objectives')
-        settings: Dict of planner settings from ARES OS
-    """
-    # 1. Initialize your Ax Client
-    ax_client = AxClient()
-    ax_client.create_experiment(
-        parameters=parameters,
-        objectives=objective,
-        parameter_constraints=constraints
-    )
-
-    # 2. Attach historical and seed data
-    for trial in data:
-        _, trial_index = ax_client.attach_trial(parameters=trial['parameters'])
-        ax_client.complete_trial(trial_index=trial_index, raw_data=trial['objectives'])
-        
-    # 3. Generate the next N trials (depends on batch size set within ARES OS )
-    parameterization, _ = ax_client.get_next_trials(max_trials=batch_size)
-    
-    # 4. Return the predicted parameters
-    return parameterization
+```bash
+python benchmarks/run_synthetic_benchmark.py --mode sobo --iterations 20 --batch-size 1 --no-plot
+python benchmarks/run_synthetic_benchmark.py --mode mobo --iterations 20 --batch-size 2 --no-plot
 ```
-
-By adhering to this structure, your custom Ax planner will automatically inherit robust data parsing, smart seeding, and seamless integration with the ARES OS environment.
 
 ## License
+
 This project is licensed under the MIT License. Copyright (c) 2026 AFRL-ARES.
 
 ## Distribution
+
 **Distribution Statement A**. Approved for public release: distribution is unlimited. AFRL-2026-2820
