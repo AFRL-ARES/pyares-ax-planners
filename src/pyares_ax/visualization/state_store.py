@@ -1,4 +1,4 @@
-"""Thread-safe shared campaign visualization state store for Bokeh and Plotly visualizers."""
+"""Thread-safe shared campaign visualization state store for the Plotly visualizer."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ class CampaignVisualizationSnapshot:
 
 
 class CampaignVisualizationStore:
-    """Thread-safe store bridging `AxPlannerBase` with Bokeh and PyAres `AresVisualizerService`.
+    """Thread-safe store bridging `AxPlannerBase` with PyAres `AresVisualizerService`.
 
     Caches the latest pending planned arms proposed by `Plan()` so ARES OS's
     `Plan -> Execute -> Analyze -> Visualize` loop can immediately render

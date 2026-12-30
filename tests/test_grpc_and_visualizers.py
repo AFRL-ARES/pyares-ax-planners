@@ -1,10 +1,7 @@
-"""Tests for PyAres gRPC planner wrapper, CampaignVisualizationStore, Bokeh, and Plotly visualizer."""
+"""Tests for PyAres gRPC planner wrapper, CampaignVisualizationStore, and Plotly visualizer."""
 
 import json
-from pathlib import Path
 
-import pandas as pd
-import pytest
 from ares_datamodel import ares_data_type_pb2
 from ares_datamodel.planning import plan_pb2
 from ares_datamodel.visualizing.remote import (
@@ -22,12 +19,9 @@ from PyAres.Utils import ares_value_utils
 from PyAres.Visualizers import VisualizationDataPoint, VisualizationRequest
 
 from pyares_ax import AxBOPlanner
-from pyares_ax.models import ObjectiveSpec, ParameterSpec, TrialRecord
 from pyares_ax.visualization import (
     AxPlotlyVisualizerService,
-    BokehIterativeVisualizer,
     CampaignVisualizationStore,
-    VisualizerServerManager,
 )
 
 
@@ -148,60 +142,6 @@ def test_visualization_store_resolves_iteration_zero_and_final_iteration_without
     assert len(df2) == 2
     assert df2.iloc[1]["score"] == 77.5
     assert bool(df2.iloc[1]["is_pending"]) is False
-
-
-def test_bokeh_visualizer_mixed_types_snapshot_and_deprecation_warning(tmp_path: Path):
-    specs = [
-        ParameterSpec("temp", AresDataType.FLOAT, bounds=(20.0, 100.0)),
-        ParameterSpec("mix", AresDataType.BOOLEAN),
-        ParameterSpec("solvent", AresDataType.STRING, choices=["water", "ethanol", "dmso"]),
-    ]
-    with pytest.warns(FutureWarning, match="deprecated"):
-        vis = BokehIterativeVisualizer(
-            param_cols=["temp", "mix", "solvent"],
-            resp_cols=["score", "cost"],
-            resp_opt_dict={"score": False, "cost": True},
-            param_bounds={"temp": (20.0, 100.0), "mix": None, "solvent": None},
-            param_specs=specs,
-        )
-
-    df = pd.DataFrame(
-        {
-            "iteration": [1, 2, 3],
-            "temp": [20.0, 60.0, 100.0],
-            "mix": [False, True, True],
-            "solvent": ["water", "ethanol", "dmso"],
-            "score": [10.0, 50.0, 40.0],
-            "cost": [5.0, 2.0, 1.0],
-        }
-    )
-    vis.push_update(df)
-    data = vis.store.get_copy()
-    assert data["mix_norm"] == [0.0, 1.0, 1.0]
-    assert data["solvent_norm"] == [0.0, 0.5, 1.0]
-    assert data["solvent_raw"] == ["water", "ethanol", "dmso"]
-
-    vis.save_snapshot(str(tmp_path))
-    assert (tmp_path / "visualizer.html").is_file()
-    assert (tmp_path / "visualizer_full_data.csv").is_file()
-    assert (tmp_path / "visualizer_nd_pareto.csv").is_file()
-
-
-def test_bokeh_manager_emits_deprecation_message_on_start(capsys):
-    mgr = VisualizerServerManager(port=0, warn_on_start=True)
-    try:
-        with pytest.warns(FutureWarning, match="removed in a future release"):
-            mgr.sync_instance(
-                instance_id="test_campaign",
-                param_cols=["x"],
-                resp_cols=["score"],
-                resp_opt_dict={"score": False},
-                param_bounds={"x": (0.0, 10.0)},
-            )
-        out = capsys.readouterr().out
-        assert "DEPRECATION NOTICE" in out
-    finally:
-        mgr.stop()
 
 
 def test_plotly_visualizer_service_options_requests_and_stream():
