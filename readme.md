@@ -12,9 +12,7 @@
 - **Safe SymPy Implicit Parameters & Linear Bound Propagation**: Supports `"<name> = <expr>"` constants, derived values, and dependent ARES parameters using a restricted SymPy parser. For linear implicit parameters (e.g., `flow_4 = total_flow - (flow_1 + flow_2 + flow_3)`), finite ARES `[min, max]` bounds are automatically propagated into Ax linear parameter constraints.
 - **Outcome Constraints & Failed Trial Resilience**: Supports Ax 1.4 outcome constraints (including constraints on objective metrics in MOBO) and maps `PLAN_FAILED`, `PLAN_UNACHIEVABLE`, and non-finite analyzer outputs cleanly to `mark_trial_failed` / `mark_trial_abandoned`.
 - **Planner-Led Stopping Criteria**: Optional `Target Thresholds` and `Stagnation Window` / `Stagnation Tolerance` settings emit `ObjectiveStatus.OBJECTIVE_ACHIEVED`.
-- **Dual Visualization**:
-  - **Primary (Recommended)**: `AxPlotlyVisualizerService` (`PyAres.Visualizers.AresVisualizerService`, default port `7084`) serving interactive Plotly charts directly to **ARES OS v2.8+** (`PlotlyViewer.razor`).
-  - **Deprecated**: Built-in Bokeh web dashboard (default port `5006`) — emits a deprecation notice on startup and **will be removed in a future release**.
+- **Built-in Plotly Visualization**: `AxPlotlyVisualizerService` (`PyAres.Visualizers.AresVisualizerService`, default port `7584`) serving interactive Plotly charts directly to **ARES OS v2.8+** (`PlotlyViewer.razor`).
 - **Stateless Per-Request Design**: Reconstructs an isolated `ax.api.Client` on every request (safe for interleaved multi-campaign requests) and optionally writes `ax_client_snapshot.json`, `trials_summary.csv`/`.xlsx`, and Ax Plotly diagnostic HTML reports to `Output Folder`.
 
 ## Installation (Python >= 3.11)
@@ -61,22 +59,17 @@ Ports align with standard PyAres conventions:
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-p`, `--port` | `7082` | gRPC port for `AresPlannerService` |
-| `-vp`, `--visualizer-port` | `7084` | gRPC port for `AresVisualizerService` (Plotly) |
-| `-bp`, `--bokeh-port` | `5006` | HTTP port for deprecated Bokeh dashboard |
+| `-p`, `--port` | `7582` | gRPC port for `AresPlannerService` |
+| `-vp`, `--visualizer-port` | `7584` | gRPC port for `AresVisualizerService` (Plotly) |
 | `--local` / `--no-local` | `--local` | Bind to localhost only or expose on LAN |
 | `--multi-objective` / `--no-multi-objective` | `--multi-objective` | Advertise `multi_objective_capable` to ARES OS |
 | `--visualizer-service` / `--no-visualizer-service` | `--visualizer-service` | Enable/disable `AxPlotlyVisualizerService` |
-| `--bokeh` / `--no-bokeh` | `--bokeh` | Enable/disable deprecated Bokeh dashboard |
 | `--timeout` | `120` | RPC timeout advertised to ARES OS (seconds) |
-
-> **Bokeh Deprecation Notice**
-> When `--bokeh` is enabled, startup prints a `[DEPRECATION NOTICE]` and emits a `FutureWarning`. Pass `--no-bokeh` to disable it and connect ARES OS to the `AresVisualizerService` endpoint on port `7084` instead.
 
 ### Connecting in ARES OS (`v2.8.0-beta.3+`)
 
-1. **Planner**: Add a remote planner pointing to `http://localhost:7082` (`Ax BO Planner`, `multi_objective_capable = True`).
-2. **Visualizer (Recommended)**: Add a remote visualizer pointing to `http://localhost:7084` (`Ax Plotly Visualizer`). Planner-coupled charts (`Parameter & Objective History`, `Pareto Front`, `Hypervolume Progress`, `Ax Surrogate Diagnostics`) mark all input schema fields as optional so they can be added without echoing planned parameters back from devices. `Mapped 2D Scatter` requires `x` and `y` numeric bindings from any device output or analyzer objective.
+1. **Planner**: Add a remote planner pointing to `http://localhost:7582` (`Ax BO Planner`, `multi_objective_capable = True`).
+2. **Visualizer**: Add a remote visualizer pointing to `http://localhost:7584` (`Ax Plotly Visualizer`). Planner-coupled charts (`Parameter & Objective History`, `Pareto Front`, `Hypervolume Progress`, `Ax Surrogate Diagnostics`) mark all input schema fields as optional so they can be added without echoing planned parameters back from devices. `Mapped 2D Scatter` requires `x` and `y` numeric bindings from any device output or analyzer objective.
 
 ## ARES OS Planner Settings Reference
 
